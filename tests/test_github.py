@@ -786,3 +786,99 @@ def test_synchronize_github_projects_updates_projects():
 
     mock_db.add.assert_not_called()
     mock_db.commit.assert_called_once()
+
+
+def test_delete_github_project_deletes_existing_project():
+    project = Project(name="vexora", github_repo_id=123)
+    db = MagicMock()
+    db.scalar.return_value = project
+
+    result = project_service.delete_github_project(db, 123)
+
+    assert result is True
+    db.delete.assert_called_once_with(project)
+    db.commit.assert_called_once()
+
+
+def test_delete_github_project_returns_false_when_not_found():
+    db = MagicMock()
+    db.scalar.return_value = None
+
+    result = project_service.delete_github_project(db, 123)
+
+    assert result is False
+    db.delete.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_delete_github_project_rolls_back_on_error():
+    project = Project(name="vexora", github_repo_id=123)
+    db = MagicMock()
+    db.scalar.return_value = project
+    db.commit.side_effect = Exception("Database error")
+
+    with pytest.raises(Exception, match="Database error"):
+        project_service.delete_github_project(db, 123)
+
+    db.rollback.assert_called_once()
+
+def test_github_webhook_repository_deleted():
+    payload = {
+        "action": "deleted",
+        "repository": {
+            "id": 123,
+            "name": "vexora",
+        },
+    }
+
+    with patch(
+        "app.api.v1.endpoints.github.verify_webhook_signature",
+        return_value=True,
+    ), patch(
+        "app.api.v1.endpoints.github.project_service.delete_github_project",
+        return_value=True,
+    ) as mock_delete:
+
+        response = test_client.post(
+            "/api/v1/integrations/github/webhook",
+            json=payload,
+            headers={
+                "X-Hub-Signature-256": "sha256=test",
+                "X-GitHub-Event": "repository",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "deleted"
+    assert response.json()["repository_id"] == 123
+    mock_delete.assert_called_once()
+
+
+def test_github_webhook_repository_deleted_not_found():
+    payload = {
+        "action": "deleted",
+        "repository": {
+            "id": 999,
+            "name": "unknown",
+        },
+    }
+
+    with patch(
+        "app.api.v1.endpoints.github.verify_webhook_signature",
+        return_value=True,
+    ), patch(
+        "app.api.v1.endpoints.github.project_service.delete_github_project",
+        return_value=False,
+    ):
+
+        response = test_client.post(
+            "/api/v1/integrations/github/webhook",
+            json=payload,
+            headers={
+                "X-Hub-Signature-256": "sha256=test",
+                "X-GitHub-Event": "repository",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "not_found"

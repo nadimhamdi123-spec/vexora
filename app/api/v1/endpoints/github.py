@@ -78,40 +78,60 @@ async def github_webhook(
             detail="Invalid JSON payload",
         ) from exc
 
-    if event != "push":
-        return {
-            "status": "ignored",
-            "event": event,
-        }
-
     repository = data.get("repository")
 
-    if not repository or not repository.get("id"):
-        raise HTTPException(
-            status_code=400,
-            detail="Missing repository information",
-        )
+    if event == "push":
+        if not repository or not repository.get("id"):
+            raise HTTPException(
+                status_code=400,
+                detail="Missing repository information",
+            )
 
-    try:
-        project = project_service.synchronize_github_project(
-            db,
-            repository["id"],
-        )
+        try:
+            project = project_service.synchronize_github_project(
+                db,
+                repository["id"],
+            )
+        except httpx.HTTPError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to synchronize repository from GitHub",
+            ) from exc
+        except Exception:
+            db.rollback()
+            raise
 
-    except httpx.HTTPError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=502,
-            detail="Unable to synchronize repository from GitHub",
-        ) from exc
+        return {
+            "status": "synchronized",
+            "event": event,
+            "repository": project.name,
+            "repository_id": project.github_repo_id,
+        }
 
-    except Exception:
-        db.rollback()
-        raise
+    if event == "repository" and data.get("action") == "deleted":
+        if not repository or not repository.get("id"):
+            raise HTTPException(
+                status_code=400,
+                detail="Missing repository information",
+            )
+
+        try:
+            deleted = project_service.delete_github_project(
+                db,
+                repository["id"],
+            )
+        except Exception:
+            db.rollback()
+            raise
+
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "event": event,
+            "repository_id": repository["id"],
+        }
 
     return {
-        "status": "synchronized",
+        "status": "ignored",
         "event": event,
-        "repository": project.name,
-        "repository_id": project.github_repo_id,
     }

@@ -147,3 +147,30 @@ def synchronize_github_project(
     except Exception:
         db.rollback()
         raise
+
+def delete_github_project(
+    db: Session,
+    repository_id: int,
+) -> bool:
+    """
+    Delete a project using its GitHub repository ID.
+    Return True if deleted, False if not found.
+    """
+    try:
+        project = db.scalar(
+            select(Project).where(
+                Project.github_repo_id == repository_id
+            )
+        )
+
+        if project is None:
+            return False
+
+        db.delete(project)
+        db.commit()
+
+        return True
+
+    except Exception:
+        db.rollback()
+        raise
