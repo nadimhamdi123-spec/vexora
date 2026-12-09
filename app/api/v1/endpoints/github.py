@@ -108,7 +108,36 @@ async def github_webhook(
             "repository": project.name,
             "repository_id": project.github_repo_id,
         }
+    if event == "repository" and data.get("action") == "edited":
+        if not repository or not repository.get("id"):
+            raise HTTPException(
+                status_code=400,
+                detail="Missing repository information",
+            )
 
+        try:
+            project = project_service.synchronize_github_project(
+                db,
+                repository["id"],
+            )
+        except httpx.HTTPError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to synchronize repository from GitHub",
+            ) from exc
+        except Exception:
+            db.rollback()
+            raise
+
+        return {
+            "status": "synchronized",
+            "event": event,
+            "action": "edited",
+            "repository": project.name,
+            "repository_id": project.github_repo_id,
+        }
+        
     if event == "repository" and data.get("action") == "deleted":
         if not repository or not repository.get("id"):
             raise HTTPException(

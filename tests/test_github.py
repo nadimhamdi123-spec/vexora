@@ -49,6 +49,7 @@ def test_create_installation_access_token():
     mock_post.assert_called_once()
 
 
+
 def test_create_installation_access_token_without_installation_id():
     with patch.object(
         client.settings,
@@ -882,3 +883,38 @@ def test_github_webhook_repository_deleted_not_found():
 
     assert response.status_code == 200
     assert response.json()["status"] == "not_found"
+
+
+def test_github_webhook_repository_edited():
+    payload = {
+        "action": "edited",
+        "repository": {
+            "id": 123,
+            "name": "vexora",
+        },
+    }
+
+    with patch(
+        "app.api.v1.endpoints.github.verify_webhook_signature",
+        return_value=True,
+    ), patch(
+        "app.api.v1.endpoints.github.project_service.synchronize_github_project",
+    ) as mock_sync:
+
+        mock_sync.return_value.name = "vexora"
+        mock_sync.return_value.github_repo_id = 123
+
+        response = test_client.post(
+            "/api/v1/integrations/github/webhook",
+            json=payload,
+            headers={
+                "X-Hub-Signature-256": "sha256=test",
+                "X-GitHub-Event": "repository",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "synchronized"
+    assert response.json()["action"] == "edited"
+    assert response.json()["repository_id"] == 123
+    mock_sync.assert_called_once()
