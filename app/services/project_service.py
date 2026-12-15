@@ -95,10 +95,25 @@ def synchronize_github_projects(
                 )
             )
 
-            if project is not None and project.user_id != user_id:
-                raise PermissionError(
-                    "This repository belongs to another user"
-                )
+
+            if project is not None:
+                if project.user_id is None and project.installation_id is None:
+                    # Adopt a legacy project returned by this installation.
+                    project.user_id = user_id
+                    project.installation_id = installation.id
+
+                elif project.user_id != user_id:
+                    raise PermissionError(
+                        "This repository belongs to another user"
+                    )
+
+                elif project.installation_id not in (None, installation.id):
+                    raise PermissionError(
+                        "This repository belongs to another installation"
+                    )
+
+                elif project.installation_id is None:
+                    project.installation_id = installation.id
 
             if project is None:
                 project = Project(

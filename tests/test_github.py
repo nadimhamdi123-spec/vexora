@@ -1007,6 +1007,7 @@ def test_synchronize_github_projects_updates_projects():
 
     existing_project = MagicMock()
     existing_project.user_id = "test-user-id"
+    existing_project.installation_id = None
     mock_db = MagicMock()
     mock_db.scalar.return_value = existing_project
     installation = MagicMock()
