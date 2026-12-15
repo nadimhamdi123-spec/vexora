@@ -1,4 +1,5 @@
 import pytest
+from unittest.mock import MagicMock
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -7,7 +8,9 @@ from sqlalchemy.pool import StaticPool
 from app.db.base import Base
 from app.models.project import Project
 from app.services import project_service
-
+from app.api.v1.endpoints.auth import get_current_user
+from app.models.user import User
+from app.models.github_installation import GitHubInstallation
 
 @pytest.fixture
 def db_session():
@@ -34,6 +37,27 @@ def db_session():
         Base.metadata.drop_all(bind=engine)
         engine.dispose()
 
+@pytest.fixture
+def github_installation(db_session):
+    user = User(
+        id="test-user-id",
+        github_id=123456,
+        github_login="nadim",
+    )
+
+    installation = GitHubInstallation(
+        github_installation_id=789012,
+        account_id=123456,
+        account_login="nadim",
+        account_type="User",
+        user_id=user.id,
+    )
+
+    db_session.add(user)
+    db_session.add(installation)
+    db_session.commit()
+
+    return installation
 
 def make_repo(
     repo_id,
@@ -51,7 +75,10 @@ def make_repo(
     }
 
 
-def test_synchronize_creates_github_projects(db_session):
+def test_synchronize_creates_github_projects(
+    db_session,
+    github_installation,
+):
     repositories = [
         make_repo(123, "vexora"),
         make_repo(456, "private-project", private=True),
@@ -64,7 +91,11 @@ def test_synchronize_creates_github_projects(db_session):
         "get_installation_repositories",
         return_value=repositories,
     ):
-        result = project_service.synchronize_github_projects(db_session)
+        result = project_service.synchronize_github_projects(
+            db_session,
+            user_id=github_installation.user_id,
+            installation=github_installation,
+        )
 
     assert result == {
         "total": 2,
@@ -83,13 +114,15 @@ def test_synchronize_creates_github_projects(db_session):
 
     assert projects_by_repo_id[123].name == "vexora"
     assert projects_by_repo_id[123].is_private is False
-
+    assert projects_by_repo_id[123].user_id == github_installation.user_id
+    assert projects_by_repo_id[123].installation_id == github_installation.id
     assert projects_by_repo_id[456].name == "private-project"
     assert projects_by_repo_id[456].is_private is True
 
 
 def test_synchronize_updates_existing_projects_without_duplicates(
     db_session,
+    github_installation,
 ):
     initial_repositories = [
         make_repo(123, "vexora"),
@@ -115,11 +148,15 @@ def test_synchronize_updates_existing_projects_without_duplicates(
         ],
     ):
         first_result = project_service.synchronize_github_projects(
-            db_session
+            db_session,
+            user_id=github_installation.user_id,
+            installation=github_installation,
         )
 
         second_result = project_service.synchronize_github_projects(
-            db_session
+            db_session,
+            user_id=github_installation.user_id,
+            installation=github_installation,
         )
 
     assert first_result == {
@@ -156,16 +193,20 @@ from app.db.session import get_db
 
 
 @pytest.fixture
-def api_client(db_session):
+def api_client(db_session, github_installation):
     def override_get_db():
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = lambda: MagicMock(
+        id="test-user-id"
+    )
 
     with TestClient(app) as test_client:
         yield test_client
 
     app.dependency_overrides.pop(get_db, None)
+    app.dependency_overrides.pop(get_current_user, None)
 
 
 def test_synchronize_github_repositories_endpoint(api_client):

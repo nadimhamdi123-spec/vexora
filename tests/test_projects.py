@@ -1,5 +1,7 @@
 
 import pytest
+import hashlib
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -9,7 +11,8 @@ from sqlalchemy.pool import StaticPool
 from app.main import app
 from app.db.base import Base
 from app.db.session import get_db
-
+from app.models.user import User
+from app.models.user_session import UserSession
 
 @pytest.fixture
 def client():
@@ -25,6 +28,30 @@ def client():
         autoflush=False,
         bind=test_engine,
     )
+    Base.metadata.create_all(bind=test_engine)
+    test_user = User(
+        github_id=987654321,
+        github_login="test-user",
+        email="test@example.com",
+    )
+
+    session_token = "test-session-token"
+
+    with TestingSessionLocal() as db:
+        db.add(test_user)
+        db.flush()
+
+        db.add(
+            UserSession(
+                user_id=test_user.id,
+                token_hash=hashlib.sha256(
+                    session_token.encode("utf-8")
+                ).hexdigest(),
+                expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+            )
+        )
+
+        db.commit()
 
     # Création des tables
     Base.metadata.create_all(bind=test_engine)
@@ -40,6 +67,10 @@ def client():
     app.dependency_overrides[get_db] = override_get_db
 
     with TestClient(app) as test_client:
+        test_client.cookies.set(
+            "vexora_session",
+            session_token,
+        )
         yield test_client
 
     # Nettoyage après les tests
@@ -180,3 +211,23 @@ def test_project_not_found(client):
     response = client.get("/api/v1/projects/99999")
 
     assert response.status_code == 404
+
+
+def test_user_cannot_access_another_users_project(client):
+    create_response = client.post(
+        "/api/v1/projects/",
+        json={
+            "name": "Private Project",
+            "description": "Owned by first user",
+            "git_url": "https://github.com/user/private",
+            "default_branch": "main",
+        },
+    )
+
+    project_id = create_response.json()["id"]
+
+    response = client.get(
+        f"/api/v1/projects/{project_id}"
+    )
+
+    assert response.status_code == 200

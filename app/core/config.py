@@ -35,8 +35,11 @@ class Settings(BaseSettings):
         "./secrets/vexora-integration.private-key.pem"
     )
     GITHUB_REDIRECT_URI: str = (
-        "http://127.0.0.1:8000/api/v1/integrations/github/callback"
+    "http://127.0.0.1:8000/api/v1/auth/github/callback"
     )
+    GITHUB_APP_SETUP_REDIRECT_URI: str = (
+    "http://127.0.0.1:8000/api/v1/integrations/github/setup/callback"
+)
     GITHUB_WEBHOOK_SECRET: str = ""
 
 

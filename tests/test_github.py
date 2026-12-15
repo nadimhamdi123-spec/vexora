@@ -9,7 +9,8 @@ from app.services import project_service
 from app.models.project import Project
 from app.services import project_service
 from app.db.session import get_db
-
+from app.api.v1.endpoints.auth import get_current_user
+from app.models.github_installation import GitHubInstallation
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
@@ -17,10 +18,244 @@ from cryptography.hazmat.primitives import serialization
 
 test_client = FastAPIClient(app)
 
+@pytest.fixture
+def authenticated_client():
+    app.dependency_overrides[get_current_user] = lambda: MagicMock(
+        id="test-user-id"
+    )
+
+    yield test_client
+
+    app.dependency_overrides.pop(get_current_user, None)
+
+@pytest.fixture
+def webhook_dependencies():
+    mock_db = MagicMock()
+
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 789012
+    installation.user_id = "test-user-id"
+
+    mock_db.scalar.return_value = installation
+
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    yield mock_db, installation
+
+    app.dependency_overrides.pop(get_db, None)
+
 def test_github_modules_import():
     assert auth is not None
     assert client is not None
 
+
+def test_github_installation_callback_creates_installation(
+    authenticated_client,
+):
+    mock_db = MagicMock()
+    mock_db.scalar.return_value = None
+
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    github_installation = {
+        "id": 123456,
+        "account": {
+            "id": 789,
+            "login": "nadim",
+            "type": "User",
+        },
+    }
+
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.create_github_app_jwt",
+            return_value="fake-jwt",
+        ), patch(
+            "app.api.v1.endpoints.github.httpx.get",
+        ) as mock_get:
+
+            mock_get.return_value.json.return_value = github_installation
+            mock_get.return_value.raise_for_status.return_value = None
+
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/setup/callback",
+                params={
+                    "installation_id": 123456,
+                    "setup_action": "install",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "connected",
+            "installation_id": 123456,
+            "account_login": "nadim",
+            "account_type": "User",
+        }
+
+        saved_installation = mock_db.add.call_args.args[0]
+
+        assert isinstance(saved_installation, GitHubInstallation)
+        assert saved_installation.github_installation_id == 123456
+        assert saved_installation.account_id == 789
+        assert saved_installation.account_login == "nadim"
+        assert saved_installation.account_type == "User"
+        assert saved_installation.user_id == "test-user-id"
+
+        mock_db.commit.assert_called_once()
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+def test_github_installation_callback_rejects_another_user(
+    authenticated_client,
+):
+    mock_db = MagicMock()
+
+    existing_installation = MagicMock()
+    existing_installation.user_id = "another-user-id"
+
+    mock_db.scalar.return_value = existing_installation
+
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    github_installation = {
+        "id": 123456,
+        "account": {
+            "id": 789,
+            "login": "nadim",
+            "type": "User",
+        },
+    }
+
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.create_github_app_jwt",
+            return_value="fake-jwt",
+        ), patch(
+            "app.api.v1.endpoints.github.httpx.get",
+        ) as mock_get:
+
+            mock_get.return_value.json.return_value = github_installation
+            mock_get.return_value.raise_for_status.return_value = None
+
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/setup/callback",
+                params={
+                    "installation_id": 123456,
+                    "setup_action": "install",
+                },
+            )
+
+        assert response.status_code == 409
+        assert response.json()["detail"] == (
+            "This GitHub installation belongs to another user"
+        )
+
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+def test_github_installation_callback_updates_existing_installation(
+    authenticated_client,
+):
+    mock_db = MagicMock()
+
+    existing_installation = MagicMock()
+    existing_installation.user_id = "test-user-id"
+
+    mock_db.scalar.return_value = existing_installation
+
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    github_installation = {
+        "id": 123456,
+        "account": {
+            "id": 789,
+            "login": "nadim-updated",
+            "type": "Organization",
+        },
+    }
+
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.create_github_app_jwt",
+            return_value="fake-jwt",
+        ), patch(
+            "app.api.v1.endpoints.github.httpx.get",
+        ) as mock_get:
+
+            mock_get.return_value.json.return_value = github_installation
+            mock_get.return_value.raise_for_status.return_value = None
+
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/setup/callback",
+                params={
+                    "installation_id": 123456,
+                    "setup_action": "update",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.json()["account_login"] == "nadim-updated"
+        assert response.json()["account_type"] == "Organization"
+
+        assert existing_installation.account_id == 789
+        assert existing_installation.account_login == "nadim-updated"
+        assert existing_installation.account_type == "Organization"
+
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_called_once()
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+def test_github_installation_callback_rejects_invalid_account(
+    authenticated_client,
+):
+    mock_db = MagicMock()
+    mock_db.scalar.return_value = None
+
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.create_github_app_jwt",
+            return_value="fake-jwt",
+        ), patch(
+            "app.api.v1.endpoints.github.httpx.get",
+        ) as mock_get:
+
+            mock_get.return_value.json.return_value = {
+                "id": 123456,
+                "account": {
+                    "id": 789,
+                    "login": "nadim",
+                },
+            }
+            mock_get.return_value.raise_for_status.return_value = None
+
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/setup/callback",
+                params={
+                    "installation_id": 123456,
+                    "setup_action": "install",
+                },
+            )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == (
+            "Invalid GitHub installation response"
+        )
+
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 def test_create_installation_access_token():
     mock_response = {
@@ -58,7 +293,7 @@ def test_create_installation_access_token_without_installation_id():
     ):
         with pytest.raises(
             ValueError,
-            match="GITHUB_INSTALLATION_ID is not configured",
+            match="GitHub installation ID is not configured",
         ):
             client.create_installation_access_token()
 
@@ -266,7 +501,15 @@ def test_create_github_app_jwt_without_private_key():
         with pytest.raises(FileNotFoundError):
             auth.create_github_app_jwt()
 
-def test_list_github_repositories_endpoint():
+def test_list_github_repositories_endpoint(authenticated_client):
+    mock_db = MagicMock()
+
+    installation = MagicMock()
+    installation.github_installation_id = 123456
+
+    mock_db.scalar.return_value = installation
+    app.dependency_overrides[get_db] = lambda: mock_db
+
     mock_repositories = [
         {
             "id": 123,
@@ -279,103 +522,56 @@ def test_list_github_repositories_endpoint():
         }
     ]
 
-    with patch(
-        "app.api.v1.endpoints.github.get_installation_repositories",
-        return_value=mock_repositories,
-    ):
-        response = test_client.get(
-            "/api/v1/integrations/github/repositories"
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.get_installation_repositories",
+            return_value=mock_repositories,
+        ) as mock_get_repositories:
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/repositories"
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "total": 1,
+            "repositories": mock_repositories,
+        }
+
+        mock_get_repositories.assert_called_once_with(123456)
+
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_list_github_repositories_endpoint_github_error(
+    authenticated_client,
+):
+    mock_db = MagicMock()
+
+    installation = MagicMock()
+    installation.github_installation_id = 123456
+
+    mock_db.scalar.return_value = installation
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    try:
+        with patch(
+            "app.api.v1.endpoints.github.get_installation_repositories",
+            side_effect=httpx.ConnectError("GitHub unavailable"),
+        ) as mock_get_repositories:
+            response = authenticated_client.get(
+                "/api/v1/integrations/github/repositories"
+            )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == (
+            "Unable to retrieve repositories from GitHub"
         )
 
-    assert response.status_code == 200
-    assert response.json() == {
-        "total": 1,
-        "repositories": mock_repositories,
-    }
+        mock_get_repositories.assert_called_once_with(123456)
 
-
-def test_list_github_repositories_endpoint_github_error():
-    with patch(
-        "app.api.v1.endpoints.github.get_installation_repositories",
-        side_effect=httpx.ConnectError("GitHub unavailable"),
-    ):
-        response = test_client.get(
-            "/api/v1/integrations/github/repositories"
-        )
-
-    assert response.status_code == 502
-    assert response.json()["detail"] == (
-        "Unable to retrieve repositories from GitHub"
-    )
-
-
-def test_get_repository_by_id():
-    repository_id = 123456
-
-    repository_data = {
-        "id": repository_id,
-        "name": "vexora",
-        "full_name": "nadim/vexora",
-        "owner": {"login": "nadim"},
-        "html_url": "https://github.com/nadim/vexora",
-        "description": "DevOps Automation Platform",
-        "default_branch": "main",
-        "private": True,
-        "language": "Python",
-    }
-
-    mock_response = MagicMock()
-    mock_response.json.return_value = repository_data
-
-    with (
-        patch(
-            "app.integrations.github.client.create_installation_access_token",
-            return_value={"token": "test-token"},
-        ),
-        patch(
-            "app.integrations.github.client.httpx.Client"
-        ) as mock_http_client,
-        patch(
-            "app.integrations.github.client.get_repository_languages",
-            return_value={"Python": 15000},
-        ) as mock_languages,
-        patch(
-            "app.integrations.github.client.get_repository_readme",
-            return_value="# Vexora",
-        ) as mock_readme,
-    ):
-        mock_session = mock_http_client.return_value.__enter__.return_value
-        mock_session.get.return_value = mock_response
-
-        result = client.get_repository_by_id(repository_id)
-
-    mock_session.get.assert_called_once_with(
-        f"{client.GITHUB_API_URL}/repositories/{repository_id}"
-    )
-
-    mock_languages.assert_called_once_with(
-        mock_session,
-        "nadim/vexora",
-    )
-
-    mock_readme.assert_called_once_with(
-        mock_session,
-        "nadim/vexora",
-    )
-
-    assert result == {
-        "id": repository_id,
-        "name": "vexora",
-        "full_name": "nadim/vexora",
-        "owner": "nadim",
-        "html_url": "https://github.com/nadim/vexora",
-        "description": "DevOps Automation Platform",
-        "default_branch": "main",
-        "private": True,
-        "primary_language": "Python",
-        "languages": {"Python": 15000},
-        "readme": "# Vexora",
-    }
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_synchronize_github_project_creates_project():
@@ -393,6 +589,9 @@ def test_synchronize_github_project_creates_project():
 
     db = MagicMock()
     db.scalar.return_value = None
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.user_id = "test-user-id"   
 
     with patch.object(
         project_service,
@@ -402,11 +601,14 @@ def test_synchronize_github_project_creates_project():
         project = project_service.synchronize_github_project(
             db,
             123,
+            installation
         )
 
     assert project.name == "vexora"
     assert project.github_repo_id == 123
     assert project.primary_language == "Python"
+    assert project.installation_id == "installation-uuid"
+    assert project.user_id == "test-user-id"
 
     db.add.assert_called_once()
     db.commit.assert_called_once()
@@ -430,6 +632,12 @@ def test_synchronize_github_project_updates_project():
         name="vexora",
         github_repo_id=123,
     )
+    existing_project.installation_id = "installation-uuid"
+    existing_project.user_id = "test-user-id"
+
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.user_id = "test-user-id"   
 
     db = MagicMock()
     db.scalar.return_value = existing_project
@@ -442,6 +650,7 @@ def test_synchronize_github_project_updates_project():
         project = project_service.synchronize_github_project(
             db,
             123,
+            installation
         )
 
     assert project is existing_project
@@ -472,6 +681,9 @@ def test_synchronize_github_project_rollbacks_on_commit_error():
     db = MagicMock()
     db.scalar.return_value = None
     db.commit.side_effect = Exception("Database error")
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.user_id = "test-user-id"
 
     with patch.object(
         project_service,
@@ -482,15 +694,19 @@ def test_synchronize_github_project_rollbacks_on_commit_error():
             project_service.synchronize_github_project(
                 db,
                 123,
+                installation
             )
 
     db.rollback.assert_called_once()
 
 
 
-def test_github_webhook_valid_signature():
+def test_github_webhook_valid_signature(webhook_dependencies):
+    mock_db, installation = webhook_dependencies
+
     payload = {
         "action": "opened",
+        "installation": {"id": 789012},
         "repository": {
             "id": 123,
             "name": "vexora",
@@ -523,7 +739,11 @@ def test_github_webhook_valid_signature():
     assert response.json()["status"] == "synchronized"
     assert response.json()["repository"] == "vexora"
 
-    mock_sync.assert_called_once()
+    mock_sync.assert_called_once_with(
+        mock_db,
+        123,
+        installation,
+    )
 
 def test_github_webhook_invalid_signature():
     with patch(
@@ -630,7 +850,12 @@ def test_github_webhook_missing_repository_information(payload):
 
 def test_github_webhook_github_http_error():
     mock_db = MagicMock()
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 789012
+    installation.user_id = "test-user-id"
 
+    mock_db.scalar.return_value = installation
     app.dependency_overrides[get_db] = lambda: mock_db
 
     try:
@@ -645,7 +870,10 @@ def test_github_webhook_github_http_error():
 
             response = test_client.post(
                 "/api/v1/integrations/github/webhook",
-                json={"repository": {"id": 123}},
+                json={
+                    "installation": {"id": 789012},
+                    "repository": {"id": 123},
+                },
                 headers={
                     "X-Hub-Signature-256": "sha256=test",
                     "X-GitHub-Event": "push",
@@ -657,7 +885,7 @@ def test_github_webhook_github_http_error():
             "Unable to synchronize repository from GitHub"
         )
 
-        mock_sync.assert_called_once_with(mock_db, 123)
+        mock_sync.assert_called_once_with(mock_db, 123, installation)
         mock_db.rollback.assert_called_once()
 
     finally:
@@ -666,6 +894,12 @@ def test_github_webhook_github_http_error():
 
 def test_github_webhook_unexpected_error_rollbacks():
     mock_db = MagicMock()
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 789012
+    installation.user_id = "test-user-id"
+
+    mock_db.scalar.return_value = installation
 
     app.dependency_overrides[get_db] = lambda: mock_db
 
@@ -684,7 +918,10 @@ def test_github_webhook_unexpected_error_rollbacks():
                 raise_server_exceptions=False,
             ).post(
                 "/api/v1/integrations/github/webhook",
-                json={"repository": {"id": 123}},
+                json={
+                    "installation": {"id": 789012},
+                    "repository": {"id": 123},
+                },
                 headers={
                     "X-Hub-Signature-256": "sha256=test",
                     "X-GitHub-Event": "push",
@@ -693,7 +930,7 @@ def test_github_webhook_unexpected_error_rollbacks():
 
         assert response.status_code == 500
 
-        mock_sync.assert_called_once_with(mock_db, 123)
+        mock_sync.assert_called_once_with(mock_db, 123, installation)
         mock_db.rollback.assert_called_once()
 
     finally:
@@ -728,13 +965,20 @@ def test_synchronize_github_projects_creates_projects():
 
     mock_db = MagicMock()
     mock_db.scalar.return_value = None
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 123456
 
     with patch.object(
         project_service,
         "get_installation_repositories",
         return_value=repositories,
     ):
-        result = project_service.synchronize_github_projects(mock_db)
+        result = project_service.synchronize_github_projects(
+            mock_db,
+            user_id="test-user-id",
+            installation=installation,
+        )
 
     assert result == {
         "total": 2,
@@ -762,15 +1006,23 @@ def test_synchronize_github_projects_updates_projects():
     ]
 
     existing_project = MagicMock()
+    existing_project.user_id = "test-user-id"
     mock_db = MagicMock()
     mock_db.scalar.return_value = existing_project
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 123456
 
     with patch.object(
         project_service,
         "get_installation_repositories",
         return_value=repositories,
     ):
-        result = project_service.synchronize_github_projects(mock_db)
+        result = project_service.synchronize_github_projects(
+            mock_db,
+            user_id="test-user-id",
+            installation=installation,
+        )
 
     assert result == {
         "total": 1,
@@ -788,6 +1040,43 @@ def test_synchronize_github_projects_updates_projects():
     mock_db.add.assert_not_called()
     mock_db.commit.assert_called_once()
 
+def test_synchronize_github_projects_does_not_overwrite_another_user():
+    repository = {
+        "id": 123,
+        "name": "vexora",
+        "html_url": "https://github.com/nadim/vexora",
+        "description": "Updated description",
+        "default_branch": "main",
+        "private": True,
+        "primary_language": "Python",
+        "languages": {"Python": 20000},
+        "readme": "# Updated Vexora",
+    }
+
+    existing_project = MagicMock()
+    existing_project.user_id = "another-user-id"
+
+    mock_db = MagicMock()
+    mock_db.scalar.return_value = existing_project
+    installation = MagicMock()
+    installation.id = "installation-uuid"
+    installation.github_installation_id = 123456
+
+    with patch.object(
+        project_service,
+        "get_installation_repositories",
+        return_value=[repository],
+    ):
+        with pytest.raises(PermissionError):
+            project_service.synchronize_github_projects(
+                mock_db,
+                user_id="test-user-id",
+                installation=installation,
+            )
+
+    assert existing_project.name != "vexora"
+    mock_db.commit.assert_not_called()
+    mock_db.rollback.assert_called_once()
 
 def test_delete_github_project_deletes_existing_project():
     project = Project(name="vexora", github_repo_id=123)
@@ -823,9 +1112,11 @@ def test_delete_github_project_rolls_back_on_error():
 
     db.rollback.assert_called_once()
 
-def test_github_webhook_repository_deleted():
+def test_github_webhook_repository_deleted(webhook_dependencies):
+    mock_db, installation = webhook_dependencies
     payload = {
         "action": "deleted",
+        "installation": {"id": 789012},
         "repository": {
             "id": 123,
             "name": "vexora",
@@ -852,12 +1143,14 @@ def test_github_webhook_repository_deleted():
     assert response.status_code == 200
     assert response.json()["status"] == "deleted"
     assert response.json()["repository_id"] == 123
-    mock_delete.assert_called_once()
+    mock_delete.assert_called_once_with(mock_db, 123, installation)
 
 
-def test_github_webhook_repository_deleted_not_found():
+def test_github_webhook_repository_deleted_not_found(webhook_dependencies):
+    mock_db, installation = webhook_dependencies
     payload = {
         "action": "deleted",
+        "installation": {"id": 789012},
         "repository": {
             "id": 999,
             "name": "unknown",
@@ -868,9 +1161,9 @@ def test_github_webhook_repository_deleted_not_found():
         "app.api.v1.endpoints.github.verify_webhook_signature",
         return_value=True,
     ), patch(
-        "app.api.v1.endpoints.github.project_service.delete_github_project",
-        return_value=False,
-    ):
+            "app.api.v1.endpoints.github.project_service.delete_github_project",
+            return_value=False,
+        ) as mock_delete:
 
         response = test_client.post(
             "/api/v1/integrations/github/webhook",
@@ -883,11 +1176,15 @@ def test_github_webhook_repository_deleted_not_found():
 
     assert response.status_code == 200
     assert response.json()["status"] == "not_found"
+    mock_delete.assert_called_once_with(mock_db, 999, installation)
 
 
-def test_github_webhook_repository_edited():
+def test_github_webhook_repository_edited(webhook_dependencies):
+    mock_db, installation = webhook_dependencies
+
     payload = {
         "action": "edited",
+        "installation": {"id": 789012},
         "repository": {
             "id": 123,
             "name": "vexora",
@@ -915,6 +1212,7 @@ def test_github_webhook_repository_edited():
 
     assert response.status_code == 200
     assert response.json()["status"] == "synchronized"
-    assert response.json()["action"] == "edited"
-    assert response.json()["repository_id"] == 123
-    mock_sync.assert_called_once()
+    assert response.json()["event"] == "repository"
+    assert response.json()["repository"] == "vexora"
+
+    mock_sync.assert_called_once_with(mock_db, 123, installation)

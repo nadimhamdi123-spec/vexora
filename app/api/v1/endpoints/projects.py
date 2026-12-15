@@ -2,7 +2,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.auth import get_current_user
 from app.db.session import get_db
+from app.models.user import User
 from app.schemas.project import (
     ProjectCreate,
     ProjectResponse,
@@ -21,21 +23,34 @@ router = APIRouter(prefix="/projects", tags=["Projects"])
 def create_project(
     data: ProjectCreate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return project_service.create_project(db, data)
+    return project_service.create_project(
+        db,
+        data,
+        current_user.id,
+    )
 
 
 @router.get("", response_model=list[ProjectResponse])
-def list_projects(db: Session = Depends(get_db)):
-    return project_service.get_projects(db)
+def list_projects(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return project_service.get_projects(db, current_user.id)
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
 def retrieve_project(
     project_id: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    project = project_service.get_project(db, project_id)
+    project = project_service.get_project(
+        db,
+        project_id,
+        current_user.id,
+    )
 
     if project is None:
         raise HTTPException(
@@ -51,8 +66,13 @@ def update_project(
     project_id: str,
     data: ProjectUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    project = project_service.get_project(db, project_id)
+    project = project_service.get_project(
+        db,
+        project_id,
+        current_user.id,
+    )
 
     if project is None:
         raise HTTPException(
@@ -70,8 +90,13 @@ def update_project(
 def remove_project(
     project_id: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    project = project_service.get_project(db, project_id)
+    project = project_service.get_project(
+        db,
+        project_id,
+        current_user.id,
+    )
 
     if project is None:
         raise HTTPException(

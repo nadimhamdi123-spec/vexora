@@ -8,23 +8,49 @@ from app.integrations.github.client import (
     get_installation_repositories,
     get_repository_by_id,
 )
-def create_project(db: Session, data: ProjectCreate) -> Project:
-    project = Project(**data.model_dump())
-    
+from app.models.github_installation import GitHubInstallation
+
+def create_project(
+    db: Session,
+    data: ProjectCreate,
+    user_id: str,
+) -> Project:
+    project = Project(
+        **data.model_dump(),
+        user_id=user_id,
+    )
+
     db.add(project)
     db.commit()
     db.refresh(project)
-    
+
     return project
 
 
-def get_projects(db: Session) -> list[Project]:
-    statement = select(Project).order_by(Project.created_at.desc())
+def get_projects(
+    db: Session,
+    user_id: str,
+) -> list[Project]:
+    statement = (
+        select(Project)
+        .where(Project.user_id == user_id)
+        .order_by(Project.created_at.desc())
+    )
+
     return list(db.scalars(statement).all())
 
 
-def get_project(db: Session, project_id: str) -> Project | None:
-    return db.get(Project, project_id)
+def get_project(
+    db: Session,
+    project_id: str,
+    user_id: str,
+) -> Project | None:
+    statement = select(Project).where(
+        Project.id == project_id,
+        Project.user_id == user_id,
+    )
+
+    return db.scalar(statement)
 
 
 def update_project(
@@ -48,61 +74,80 @@ def delete_project(db: Session, project: Project) -> None:
     db.commit()
 
 
-def synchronize_github_projects(db: Session) -> dict:
-    repositories = get_installation_repositories()
+
+def synchronize_github_projects(
+    db: Session,
+    user_id: str,
+    installation: GitHubInstallation,
+) -> dict:
+    repositories = get_installation_repositories(
+        installation.github_installation_id
+    )
 
     created = 0
     updated = 0
 
-    for repo in repositories:
-        project = db.scalar(
-            select(Project).where(
-                Project.github_repo_id == repo["id"]
+    try:
+        for repo in repositories:
+            project = db.scalar(
+                select(Project).where(
+                    Project.github_repo_id == repo["id"]
+                )
             )
-        )
 
-        if project is None:
-            project = Project(
-                name=repo["name"],
-                description=repo.get("description"),
-                git_url=repo["html_url"],
-                default_branch=repo["default_branch"],
-                github_repo_id=repo["id"],
-                is_private=repo["private"],
-                primary_language=repo.get("primary_language"),
-                languages=repo.get("languages"),
-                readme=repo.get("readme"),
-            )
-            db.add(project)
-            created += 1
+            if project is not None and project.user_id != user_id:
+                raise PermissionError(
+                    "This repository belongs to another user"
+                )
 
-        else:
-            project.name = repo["name"]
-            project.description = repo.get("description")
-            project.git_url = repo["html_url"]
-            project.default_branch = repo["default_branch"]
-            project.is_private = repo["private"]
-            project.primary_language = repo.get("primary_language")
-            project.languages = repo.get("languages")
-            project.readme = repo.get("readme")
-            updated += 1
+            if project is None:
+                project = Project(
+                    name=repo["name"],
+                    description=repo.get("description"),
+                    git_url=repo["html_url"],
+                    default_branch=repo["default_branch"],
+                    github_repo_id=repo["id"],
+                    installation_id=installation.id,
+                    user_id=user_id,
+                    is_private=repo["private"],
+                    primary_language=repo.get("primary_language"),
+                    languages=repo.get("languages"),
+                    readme=repo.get("readme"),
+                )
+                db.add(project)
+                created += 1
 
-    db.commit()
+            else:
+                project.name = repo["name"]
+                project.description = repo.get("description")
+                project.git_url = repo["html_url"]
+                project.default_branch = repo["default_branch"]
+                project.is_private = repo["private"]
+                project.primary_language = repo.get("primary_language")
+                project.languages = repo.get("languages")
+                project.readme = repo.get("readme")
+                updated += 1
 
-    return {
-        "total": len(repositories),
-        "created": created,
-        "updated": updated,
-    }
+        db.commit()
+
+        return {
+            "total": len(repositories),
+            "created": created,
+            "updated": updated,
+        }
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def synchronize_github_project(
     db: Session,
     repository_id: int,
+    installation: GitHubInstallation,
 ) -> Project:
     """
-    Synchronize one GitHub repository with the local database.
-    Create the project if it does not exist, otherwise update it.
+    Synchronize one repository only if it belongs to this installation.
     """
 
     repo = get_repository_by_id(repository_id)
@@ -114,22 +159,17 @@ def synchronize_github_project(
             )
         )
 
-        if project is None:
-            project = Project(
-                name=repo["name"],
-                description=repo.get("description"),
-                git_url=repo["html_url"],
-                default_branch=repo["default_branch"],
-                github_repo_id=repo["id"],
-                is_private=repo["private"],
-                primary_language=repo.get("primary_language"),
-                languages=repo.get("languages"),
-                readme=repo.get("readme"),
-            )
+        if project is not None:
+            if project.installation_id != installation.id:
+                raise PermissionError(
+                    "This repository belongs to another installation"
+                )
 
-            db.add(project)
+            if project.user_id != installation.user_id:
+                raise PermissionError(
+                    "This repository belongs to another user"
+                )
 
-        else:
             project.name = repo["name"]
             project.description = repo.get("description")
             project.git_url = repo["html_url"]
@@ -139,10 +179,57 @@ def synchronize_github_project(
             project.languages = repo.get("languages")
             project.readme = repo.get("readme")
 
+        else:
+            project = Project(
+                name=repo["name"],
+                description=repo.get("description"),
+                git_url=repo["html_url"],
+                default_branch=repo["default_branch"],
+                github_repo_id=repo["id"],
+                installation_id=installation.id,
+                user_id=installation.user_id,
+                is_private=repo["private"],
+                primary_language=repo.get("primary_language"),
+                languages=repo.get("languages"),
+                readme=repo.get("readme"),
+            )
+            db.add(project)
+
         db.commit()
         db.refresh(project)
 
         return project
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_github_project(
+    db: Session,
+    repository_id: int,
+    installation: GitHubInstallation,
+) -> bool:
+    """
+    Delete a repository only if it belongs to this installation.
+    """
+
+    try:
+        project = db.scalar(
+            select(Project).where(
+                Project.github_repo_id == repository_id,
+                Project.installation_id == installation.id,
+                Project.user_id == installation.user_id,
+            )
+        )
+
+        if project is None:
+            return False
+
+        db.delete(project)
+        db.commit()
+
+        return True
 
     except Exception:
         db.rollback()

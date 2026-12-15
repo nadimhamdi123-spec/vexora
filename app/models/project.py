@@ -2,28 +2,32 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    ForeignKey,
     Index,
     JSON,
     String,
     Text,
 )
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.db.base import Base
 
 
 class Project(Base):
     __tablename__ = "projects"
+
     __table_args__ = (
-    Index(
-        "uq_projects_github_repo_id",
-        "github_repo_id",
-        unique=True,
+        Index(
+            "uq_projects_github_repo_id",
+            "github_repo_id",
+            unique=True,
         ),
     )
+
     id: Mapped[str] = mapped_column(
         String(36),
         primary_key=True,
@@ -57,6 +61,19 @@ class Project(Base):
         nullable=True,
     )
 
+    installation_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("github_installations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+
     is_private: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -77,6 +94,7 @@ class Project(Base):
         Text,
         nullable=True,
     )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -89,3 +107,14 @@ class Project(Base):
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
+
+    installation = relationship(
+        "GitHubInstallation",
+        back_populates="projects",
+    )
+
+    user = relationship(
+        "User",
+        back_populates="projects",
+    )
+    

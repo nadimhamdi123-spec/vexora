@@ -11,19 +11,28 @@ from app.integrations.github.auth import create_github_app_jwt
 GITHUB_API_URL = "https://api.github.com"
 
 
-def create_installation_access_token() -> dict[str, Any]:
+
+def create_installation_access_token(
+    installation_id: int | str | None = None,
+) -> dict[str, Any]:
     """
     Create an access token for a GitHub App installation.
     """
 
-    if not settings.GITHUB_INSTALLATION_ID:
-        raise ValueError("GITHUB_INSTALLATION_ID is not configured")
+    installation_id = (
+        installation_id or settings.GITHUB_INSTALLATION_ID
+    )
+
+    if not installation_id:
+        raise ValueError(
+            "GitHub installation ID is not configured"
+        )
 
     app_jwt = create_github_app_jwt()
 
     url = (
         f"{GITHUB_API_URL}/app/installations/"
-        f"{settings.GITHUB_INSTALLATION_ID}/access_tokens"
+        f"{installation_id}/access_tokens"
     )
 
     headers = {
@@ -48,6 +57,7 @@ def create_installation_access_token() -> dict[str, Any]:
             data["expires_at"].replace("Z", "+00:00")
         ),
     }
+
 
 
 def get_repository_languages(
@@ -88,13 +98,15 @@ def get_repository_readme(
     return response.text
 
 
-def get_installation_repositories() -> list[dict[str, Any]]:
+def get_installation_repositories(
+    installation_id: int | str | None = None,
+) -> list[dict[str, Any]]:
     """
     Retrieve all repositories accessible to the GitHub App installation,
     including languages and README content.
     """
 
-    installation = create_installation_access_token()
+    installation = create_installation_access_token(installation_id=installation_id)
     token = installation["token"]
 
     headers = {
@@ -165,13 +177,16 @@ def get_installation_repositories() -> list[dict[str, Any]]:
     return repositories
 
 
-def get_repository_by_id(repository_id: int) -> dict[str, Any]:
+def get_repository_by_id(
+    repository_id: int,
+    installation_id: int | str | None = None,
+) -> dict[str, Any]:
     """
     Retrieve one repository accessible to the GitHub App installation,
     including languages and README content.
     """
 
-    installation = create_installation_access_token()
+    installation = create_installation_access_token(installation_id=installation_id)
     token = installation["token"]
 
     headers = {
